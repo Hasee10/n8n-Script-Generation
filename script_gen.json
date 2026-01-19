@@ -1,0 +1,990 @@
+{
+  "name": "script_gen",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "const r = items[0].json;\n\nreturn [{\n  json: {\n    product_id: r.id,\n    product_name: r.product_name,\n    company: r.company,\n    composition: r.composition || \"\",\n    dosage: r.dosage || \"\",\n    crop_suitability: r.crop_suitability || \"\",\n    price: r.price,\n    priority: r.priority\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        176
+      ],
+      "id": "fcee722d-bd7a-4137-bae5-451d978be106",
+      "name": "Func_BuildProductJSON"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        176
+      ],
+      "id": "82276718-65eb-4f66-a687-a9ae359d32b3",
+      "name": "Cron_Hourly"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f8266892-824c-4ce8-aac8-40ec4d9fd8f3",
+              "name": "script_text",
+              "value": "={{$json.candidates[0].content.parts[0].text}}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        848,
+        176
+      ],
+      "id": "64415ef6-a4d7-4d97-aa1a-167ab5ad76a1",
+      "name": "Edit Fields"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaSyAenJhmCjfUqiQ0_iDqNFZbxTQdjUW612g",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"contents\": [\n    {\n      \"parts\": [\n        {\n          \"text\": \"You are a concise, farmer-friendly video script writer.\\nWrite a 60–90s product explainer in exactly 6 scenes separated by '---'. Each scene has 'Voice:' and 'Visual:' lines. Cover these sections in order: 1) Intro 2) Composition 3) Dosage/Mix 4) Crops/Stage (target crops) 5) Safety 6) Advantage + CTA.\\n\\nTone: match the sample video style (clear, friendly, trustworthy, focused on benefits and usage accuracy).\\n\\nProduct JSON:\\n{{ $json.product_name }}\"\n        }\n      ]\n    }\n  ]\n}\n",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        672,
+        176
+      ],
+      "id": "3a4f881e-17fb-4283-bcc7-ed3d73a3cd1e",
+      "name": "Nano_Banana_Node"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO scripts (product_id, content, status)\nVALUES (\n  {{ $('DB_SelectNextProduct1').item.json.id }},\n  {{ \"'\" + ($item(0).$node[\"Edit Fields\"].json.script_text || \"\").replace(/'/g, \"''\") + \"'\" }},\n  'pending_approval'\n)\nRETURNING id AS script_id, product_id;\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1040,
+        176
+      ],
+      "id": "52a89f43-af18-4cde-9687-461e89371927",
+      "name": "DB_InsertScriptPending"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get text just inserted or from HTTP response fallback\nconst text =\n  $item(0).$node[\"DB_InsertScriptPending\"].json.content ||\n  $json.script_text ||\n  \"\";\n\nconst scenes = text.split(/^\\s*---\\s*$/m).map(s => s.trim()).filter(Boolean);\n\nfunction has(label) {\n  return new RegExp(`\\\\b${label}\\\\b`, 'i').test(text);\n}\n\nconst checks = {\n  sixScenes: scenes.length === 6,\n  voiceVisualPerScene: scenes.every(s =>\n    /Voice:\\s*\\S+/i.test(s) && /Visual:\\s*\\S+/i.test(s)\n  ),\n  composition: /compos/i.test(text),\n  dosage: /dosage|mix/i.test(text),\n  crops: /crop|stage/i.test(text),\n  safety: /safety|precaution/i.test(text),\n  advantageCTA: /(advantage|why|unique)/i.test(text) &&\n                /(call[- ]?to[- ]?action|CTA|buy|contact)/i.test(text)\n};\n\nlet result = \"needs_edit\";\nlet reasons = [];\n\nif (!checks.sixScenes || !checks.voiceVisualPerScene) reasons.push(\"Scene format\");\nif (!checks.composition) reasons.push(\"Composition missing\");\nif (!checks.dosage) reasons.push(\"Dosage/Mix missing\");\nif (!checks.crops) reasons.push(\"Crops/Stage missing\");\nif (!checks.safety) reasons.push(\"Safety missing\");\nif (!checks.advantageCTA) reasons.push(\"Advantage/CTA missing\");\n\nif (reasons.length === 0) result = \"auto_approve\";\nif (reasons.length >= 3) result = \"bad_regen\";\n\nreturn [{\n  json: {\n    qc: { result, reasons, scenes: scenes.length },\n    script_id: $json.script_id,\n    product_id: $json.product_id,\n    priority: $item(0).$node[\"Func_BuildProductJSON\"].json.product?.priority ?? 1000\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1408,
+        176
+      ],
+      "id": "0e622327-7199-435b-9669-fb951c3bfcd4",
+      "name": "Func_QC_Evaluate"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{$json.qc.result}}",
+                    "rightValue": "auto_approve",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "a4679443-c60a-48b2-b8c2-e1354ce4c65e"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "0164ec68-9763-467a-8bb2-337cad72f1d3",
+                    "leftValue": "={{$json.qc.result}}",
+                    "rightValue": "needs_edit",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "c746f803-3c29-4b01-a9ce-1d4586f1fd07",
+                    "leftValue": "={{$json.qc.result}}",
+                    "rightValue": "bad_regen",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.3,
+      "position": [
+        1648,
+        304
+      ],
+      "id": "17aae65e-e330-4cf8-be7b-79973d43877d",
+      "name": "Switch_QC_Result"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE scripts\nSET status = 'approved'\nWHERE id = $1\nRETURNING id AS script_id, product_id;\n",
+        "options": {
+          "queryReplacement": "={{ [\n  Number(\n    $json.script_id\n    || $node[\"Func_QC_Regen\"].json.script_id\n    || $node[\"Func_QC_Evaluate\"].json.script_id\n    || $node[\"Set_CarryIds\"].json.script_id\n    || $node[\"DB_InsertScriptPending\"].json.script_id\n    || $node[\"DB_InsertScriptPending\"].json.id\n  )\n] }}\n"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        3824,
+        32
+      ],
+      "id": "06489cf8-3825-4fd3-a311-99a0845d8be8",
+      "name": "DB_UpdateScriptApproved"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE scripts\nSET status = 'pending_approval'\nWHERE id = {{\n  $json.script_id\n  || $item(0).$node[\"Func_QC_Regen\"].json.script_id\n  || \n  $('Func_QC_Evaluate').item.json.script_id\n  || $('DB_InsertScriptPending').item.json.script_id\n}};\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        3840,
+        320
+      ],
+      "id": "5632f991-e9fb-422a-b401-034ac7daf6bf",
+      "name": "DB_KeepPendingApproval",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE scripts\nSET status = 'regenerating'\nWHERE id = {{ $json.script_id }};\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1936,
+        672
+      ],
+      "id": "51865758-dac8-42e6-9a62-e93445347fa6",
+      "name": "DB_UpdateRegenerating"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"product_id\": \"={{ $('DB_InsertScriptPending').item.json.product_id }}\",\n  \"previous_script_id\": \"={{ $('DB_InsertScriptPending').item.json.script_id }}\",\n  \"reasons\": \"={{ $('Switch_QC_Result').item.json.qc.result }}\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        32,
+        688
+      ],
+      "id": "caa10561-fb7a-439d-8aa4-f19277d4be57",
+      "name": "HTTP_Trigger_RegenWorkflow1"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "985d6043-0b0c-4ecc-8ef1-ef8b2065de07",
+              "name": "product_id",
+              "value": "= {{ $('DB_InsertScriptPending').item.json.product_id }}",
+              "type": "string"
+            },
+            {
+              "id": "6fea3c69-f1cf-458c-8bd5-29f6c06433b4",
+              "name": "script_id",
+              "value": "={{ $('DB_InsertScriptPending').item.json.script_id }}",
+              "type": "string"
+            },
+            {
+              "id": "2b35a760-6bca-4c16-9447-089849acee32",
+              "name": "qc_reasons",
+              "value": "={{ $('Switch_QC_Result').item.json.qc.reasons }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2192,
+        672
+      ],
+      "id": "158dbee1-86c8-4a64-a45f-07c7ae8b8d71",
+      "name": "Set_RegenPayload"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "7229d4d2-0085-44d6-b688-35ce457ffb72",
+              "name": "attempts",
+              "value": "[1,2,3,4,5,6,7,8,9,10]",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2400,
+        672
+      ],
+      "id": "8ac5e786-a702-48fa-afe8-57e77bcbbaf3",
+      "name": "Set_AttemptArray"
+    },
+    {
+      "parameters": {
+        "options": {
+          "reset": "={{ $json.attempts }}"
+        }
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        2640,
+        672
+      ],
+      "id": "52244fc4-33ec-4d07-9240-7ce5736fe33c",
+      "name": "Loop Over Items"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaSyAenJhmCjfUqiQ0_iDqNFZbxTQdjUW612g",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "=json",
+        "bodyParameters": {
+          "parameters": [
+            {}
+          ]
+        },
+        "jsonBody": "={\n  \"systemInstruction\": {\n    \"parts\": [\n      {\n        \"text\": \"Rewrite the script in 6 scenes (Voice/Visual each). Fix ONLY these issues: {{Array.isArray($json.qc_reasons) ? $json.qc_reasons.join(', ') : ''}}. Keep it concise, farmer-friendly, and follow this exact order: 1 Intro/title, 2 Composition, 3 Dosage & mixing, 4 Crops & stage, 5 Safety, 6 Advantage + CTA (Kissan Ghar). Use '---' between scenes.\"\n      }\n    ]\n  },\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Product Name:\\n{{ $('Func_BuildProductJSON').item.json.product_name }}\\n\\nPrevious draft to improve:\\n{{ $('DB_InsertScriptPending').item.json.script_id }}\"\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2896,
+        656
+      ],
+      "id": "f7d69295-4b47-4f88-928c-66080c0cb4a0",
+      "name": "Gemini regeneration HTTP node"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get the new script text from the Gemini regeneration node\nconst newScriptText = items[0].json.candidates[0].content.parts[0].text;\nconst productJson = JSON.parse(items[0].json.systemInstruction.parts[0].text.match(/Product JSON:\\s*({[\\s\\S]*?})/i)?.[1] || '{}');\nconst scriptId = $item(0).$node[\"Set_RegenPayload\"].json.script_id;\nconst productId = $item(0).$node[\"Set_RegenPayload\"].json.product_id;\n\nconst text = newScriptText || \"\";\nconst scenes = text.split(/^\\s*---\\s*$/m).map(s => s.trim()).filter(Boolean);\n\n// QC Checks\nconst checks = {\n  sixScenes: scenes.length === 6,\n  voiceVisualPerScene: scenes.every(s =>\n    /Voice:\\s*\\S+/i.test(s) && /Visual:\\s*\\S+/i.test(s)\n  ),\n  composition: /compos/i.test(text),\n  dosage: /dosage|mix/i.test(text),\n  crops: /crop|stage/i.test(text),\n  safety: /safety|precaution/i.test(text),\n  advantageCTA: /(advantage|why|unique)/i.test(text) &&\n                /(call[- ]?to[- ]?action|CTA|buy|contact)/i.test(text)\n};\n\nlet result = \"needs_edit\";\nlet reasons = [];\n\nif (!checks.sixScenes || !checks.voiceVisualPerScene) reasons.push(\"Scene format\");\nif (!checks.composition) reasons.push(\"Composition missing\");\nif (!checks.dosage) reasons.push(\"Dosage/Mix missing\");\nif (!checks.crops) reasons.push(\"Crops/Stage missing\");\nif (!checks.safety) reasons.push(\"Safety missing\");\nif (!checks.advantageCTA) reasons.push(\"Advantage/CTA missing\");\n\nif (reasons.length === 0) result = \"auto_approve\";\n// Use a higher bar for \"bad_regen\" on the retry loop, maybe > 4 issues.\nif (reasons.length > 4) result = \"bad_regen\"; \n\nreturn [{\n  json: {\n    qc: { result, reasons, scenes: scenes.length },\n    script_id: scriptId,\n    product_id: productId,\n    new_script_text: newScriptText,\n    priority: productJson.priority ?? 1000\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        32,
+        864
+      ],
+      "id": "4f42381c-079a-4f28-80e6-aeb973c3df43",
+      "name": "Code_ProcessRegen1"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "b939ee1f-0a26-4ae1-a382-9dc39074d88c",
+              "name": "new_script",
+              "value": "={{$json.candidates?.[0]?.content?.parts?.[0]?.text   || $json.candidates?.[0]?.output_text   || $json.output   || $json.text   || ''}}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        3120,
+        656
+      ],
+      "id": "94cdae82-4aa9-494e-a214-bb3e8fab6fca",
+      "name": "Set_RegenScript"
+    },
+    {
+      "parameters": {
+        "jsCode": "const text = $json.new_script || \"\";\nconst scenes = text.split(/^\\s*---\\s*$/m).map(s => s.trim()).filter(Boolean);\n\nconst checks = {\n  sixScenes: scenes.length === 6,\n  voiceVisualPerScene: scenes.every(s => /Voice:\\s*\\S+/i.test(s) && /Visual:\\s*\\S+/i.test(s)),\n  composition: /composi/i.test(text),\n  dosage: /dosage|mix/i.test(text),\n  crops: /crop|stage/i.test(text),\n  safety: /safety|precaution/i.test(text),\n  advantageCTA: /(advantage|unique|why)/i.test(text) && /kissan ghar|call[- ]?to[- ]?action/i.test(text)\n};\n\nlet reasons = [];\nif (!checks.sixScenes || !checks.voiceVisualPerScene) reasons.push(\"Scene format invalid\");\nif (!checks.composition) reasons.push(\"Composition missing\");\nif (!checks.dosage) reasons.push(\"Dosage missing\");\nif (!checks.crops) reasons.push(\"Crops/stage missing\");\nif (!checks.safety) reasons.push(\"Safety missing\");\nif (!checks.advantageCTA) reasons.push(\"Advantage/CTA missing\");\n\nlet result = \"needs_edit\";\nif (reasons.length === 0) result = \"auto_approve\";\nif (reasons.length >= 3) result = \"bad_regen\";\n\nreturn [{\n  json: {\n    ...$json,\n    qc: { result, reasons }\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3360,
+        656
+      ],
+      "id": "9f03df09-974b-4623-bb73-87715f87fff2",
+      "name": "Func_QC_Regen"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.qc.result }}",
+                    "rightValue": "needs_edit",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "a4ee6941-7b7e-413d-9b1b-099765d50f38"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "8cd2f8f7-b726-447f-985f-2ad9b377a236",
+                    "leftValue": "={{ $json.qc.result }}",
+                    "rightValue": "auto_approve",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "6a6d7fa3-12a9-4c4f-be9d-385968b5fa67",
+                    "leftValue": "={{ $json.qc.result }}",
+                    "rightValue": "bad_regen",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.3,
+      "position": [
+        3536,
+        640
+      ],
+      "id": "76b8d904-f32f-4521-ac71-1880c1ff4444",
+      "name": "Switch_QC_Regen"
+    },
+    {
+      "parameters": {
+        "content": "## Script Regeneration Branch for bad script.\n",
+        "height": 80,
+        "width": 496
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1936,
+        880
+      ],
+      "id": "e1fa19d4-64b6-4387-a7a2-a3fa98aef1ec",
+      "name": "Sticky Note1"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "fe51b5ec-d84b-40f3-8401-1a1cc8425632",
+              "name": "script_id",
+              "value": "={{ $json.script_id }}",
+              "type": "string"
+            },
+            {
+              "id": "e9f7e1e7-7588-4209-acee-1903ad945214",
+              "name": "product_id",
+              "value": "={{ $json.product_id }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1216,
+        176
+      ],
+      "id": "ece5ce91-18e0-4a25-81cc-7b7919aad479",
+      "name": "Set_CarryIds"
+    },
+    {
+      "parameters": {
+        "content": "## Script Regeneration Branch for bad script.\n",
+        "height": 80,
+        "width": 496
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "id": "49853ed1-516a-49fe-86fd-b7a58c08bf5c",
+      "name": "Sticky Note"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hasee122.app.n8n.cloud/webhook/video_gen",
+        "sendBody": true,
+        "specifyBody": "=json",
+        "bodyParameters": {
+          "parameters": [
+            {}
+          ]
+        },
+        "jsonBody": "={\n  \"script_id\": \"={{ $('Switch_QC_Result').item.json.script_id }}\",\n  \"status\": \"ready_for_video\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4064,
+        320
+      ],
+      "id": "5a43eb53-2ee0-42e8-ae7d-e5059496099a",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  p.id, \n  p.product_name, \n  p.company, \n  p.composition, \n  p.dosage,\n  p.crop_suitability, \n  p.price, \n  p.priority\nFROM products p\nLEFT JOIN scripts s \n  ON s.product_id = p.id\nWHERE s.product_id IS NULL\nORDER BY p.priority ASC, p.created_at ASC\nLIMIT 1;\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        224,
+        176
+      ],
+      "id": "3e001b64-7504-4d74-9a93-9d345ce1fdad",
+      "name": "DB_SelectNextProduct1",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "fe51b5ec-d84b-40f3-8401-1a1cc8425632",
+              "name": "script_id",
+              "value": "={{ $json.new_script }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        3600,
+        80
+      ],
+      "id": "278d4325-0bdc-4d7c-888e-67d0edae274b",
+      "name": "Set_CarryIds1"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hasee122.app.n8n.cloud/webhook/video_gen",
+        "sendBody": true,
+        "specifyBody": "=json",
+        "bodyParameters": {
+          "parameters": [
+            {}
+          ]
+        },
+        "jsonBody": "={\n  \"script_id\": \"={{ $('Switch_QC_Result').item.json.script_id }}\",\n  \"status\": \"ready_for_video\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4064,
+        16
+      ],
+      "id": "8f49c488-1261-4f45-b986-92a3644b3418",
+      "name": "HTTP Request2"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "script-generate",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        304,
+        480
+      ],
+      "id": "498d95ec-b5ae-4ebd-b3ef-bdccefd6f452",
+      "name": "Script-Generattion",
+      "webhookId": "6af19025-8484-41ab-8541-9c65cc5f2158"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://veronika-semiconventional-nonremedially.ngrok-free.dev/api/webhooks/n8n/script-callback",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Authorization",
+              "value": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhM2I4OGVkMi03ZmVjLTQ1MzgtOTlkNC1kNTlkNGQ1MTQ0YzkiLCJpc3MiOiJuOG4iLCJhdWQiOiJwdWJsaWMtYXBpIiwiaWF0IjoxNzYwMTc1NTc1fQ.q6_K4Bhi9O4r8N7L0iI-wsu2A8_g5cUiHxLzuVgchtM"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "video_id",
+              "value": "={{ $json.body.video_id }}"
+            },
+            {
+              "name": "script",
+              "value": "Here will be script"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        528,
+        480
+      ],
+      "id": "35b0e294-5f6f-4832-b723-f72101cb5df5",
+      "name": "Script-callback"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Func_BuildProductJSON": {
+      "main": [
+        [
+          {
+            "node": "Nano_Banana_Node",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cron_Hourly": {
+      "main": [
+        [
+          {
+            "node": "DB_SelectNextProduct1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Edit Fields": {
+      "main": [
+        [
+          {
+            "node": "DB_InsertScriptPending",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nano_Banana_Node": {
+      "main": [
+        [
+          {
+            "node": "Edit Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DB_InsertScriptPending": {
+      "main": [
+        [
+          {
+            "node": "Set_CarryIds",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Func_QC_Evaluate": {
+      "main": [
+        [
+          {
+            "node": "Switch_QC_Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch_QC_Result": {
+      "main": [
+        [
+          {
+            "node": "DB_UpdateScriptApproved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "DB_KeepPendingApproval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "DB_UpdateRegenerating",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DB_UpdateScriptApproved": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DB_KeepPendingApproval": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DB_UpdateRegenerating": {
+      "main": [
+        [
+          {
+            "node": "Set_RegenPayload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set_RegenPayload": {
+      "main": [
+        [
+          {
+            "node": "Set_AttemptArray",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set_AttemptArray": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Items": {
+      "main": [
+        [
+          {
+            "node": "Gemini regeneration HTTP node",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Set_AttemptArray",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini regeneration HTTP node": {
+      "main": [
+        [
+          {
+            "node": "Set_RegenScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set_RegenScript": {
+      "main": [
+        [
+          {
+            "node": "Func_QC_Regen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Func_QC_Regen": {
+      "main": [
+        [
+          {
+            "node": "Switch_QC_Regen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch_QC_Regen": {
+      "main": [
+        [
+          {
+            "node": "DB_KeepPendingApproval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Set_CarryIds1",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Set_AttemptArray",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set_CarryIds": {
+      "main": [
+        [
+          {
+            "node": "Func_QC_Evaluate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DB_SelectNextProduct1": {
+      "main": [
+        [
+          {
+            "node": "Func_BuildProductJSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set_CarryIds1": {
+      "main": [
+        [
+          {
+            "node": "DB_UpdateScriptApproved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Script-Generattion": {
+      "main": [
+        [
+          {
+            "node": "Script-callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "c8d7c234-bf7c-4abf-9e03-a9655f5df28d",
+  "meta": {
+    "instanceId": "57fec808b951098d0e8489deeba42c88d9078c1c19d4b0da3a00f5d445cc2cbf"
+  },
+  "id": "7KbOBlAtO5rRpZSS",
+  "tags": []
+}
